@@ -18,7 +18,7 @@ use crate::access::{
     decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
 };
 use crate::narinfo::Compression as NixCompression;
-use crate::storage::{LocalStorageConfig, S3StorageConfig};
+use crate::storage::{AzureStorageConfig, LocalStorageConfig, S3StorageConfig};
 
 /// Application prefix in XDG base directories.
 ///
@@ -227,6 +227,10 @@ pub enum StorageConfig {
     /// S3 storage.
     #[serde(rename = "s3")]
     S3(S3StorageConfig),
+
+    /// Azure Blob Storage.
+    #[serde(rename = "azure")]
+    Azure(AzureStorageConfig),
 }
 
 /// Data chunking.

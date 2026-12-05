@@ -53,13 +53,19 @@ url = "%database_url%"
 [storage]
 # Storage type
 #
-# Can be "local" or "s3".
+# Can be "local", "s3", or "azure".
 type = "local"
 
 # ## Local storage
 
 # The directory to store all files under
 path = "%storage_path%"
+
+# ## Azure Blob Storage (set type to "azure" and uncomment below)
+
+#account = "mystorageaccount"
+#container = "attic"
+#endpoint = "https://mystorageaccount.blob.core.windows.net"
 
 # ## S3 Storage (set type to "s3" and uncomment below)
 
