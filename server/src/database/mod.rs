@@ -10,7 +10,11 @@ use sea_orm::entity::Iterable as EnumIterable;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::{JoinType, QueryOrder, QuerySelect, QueryTrait};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query, Value};
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
+use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+use sea_orm::{
+    ActiveValue::Set, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr,
+    ExprTrait, FromQueryResult,
+};
 use tokio::task;
 
 use crate::error::{ErrorKind, ServerError, ServerResult};
@@ -30,6 +34,26 @@ const SELECT_CACHE: &str = "C_";
 const SELECT_NAR: &str = "N_";
 const SELECT_CHUNK: &str = "CH_";
 const SELECT_CHUNKREF: &str = "CHR_";
+
+/// Connects to the database at `url`.
+pub async fn connect(url: &str) -> Result<DatabaseConnection, DbErr> {
+    let mut options = ConnectOptions::new(url);
+
+    // SQLite-specific performance tuning, see
+    // https://phiresky.github.io/blog/2020/sqlite-performance-tuning/ for details.
+    //
+    // These are connection options rather than statements run once on the pool:
+    // except for `journal_mode`, the pragmas only last for the connection they
+    // are run on, and the pool opens new connections over its lifetime.
+    options.map_sqlx_sqlite_opts(|opts| {
+        opts.journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("temp_store", "memory")
+            .pragma("mmap_size", "30000000000")
+    });
+
+    Database::connect(options).await
+}
 
 pub trait AtticDatabase: Send + Sync {
     /// Retrieves an object in a binary cache by its store path hash, returning all its
@@ -398,5 +422,51 @@ impl Drop for ChunkGuard {
                 tracing::warn!("Failed to decrement holders count: {}", e);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use sea_orm::sqlx::{self, SqliteConnection};
+
+    async fn pragma_int(conn: &mut SqliteConnection, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+    }
+
+    /// The pool replaces connections over time (idle timeout, max lifetime),
+    /// so the SQLite tuning must hold on every connection it opens, not just
+    /// the first one.
+    #[tokio::test]
+    async fn sqlite_pragmas_apply_to_every_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("server.db").display()
+        );
+        let db = connect(&url).await.unwrap();
+        let pool = db.get_sqlite_connection_pool();
+
+        // Close the pool's initial connection so that the next acquire opens a new one.
+        pool.acquire().await.unwrap().close().await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(
+            pragma_int(&mut conn, "PRAGMA synchronous").await,
+            1,
+            "NORMAL"
+        );
+        assert_eq!(
+            pragma_int(&mut conn, "PRAGMA temp_store").await,
+            2,
+            "MEMORY"
+        );
+        assert!(pragma_int(&mut conn, "PRAGMA mmap_size").await > 0);
     }
 }
