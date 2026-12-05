@@ -1,6 +1,8 @@
 //! Remote file storage.
 
+mod azure;
 mod local;
+mod object;
 mod s3;
 
 use enum_dispatch::enum_dispatch;
@@ -9,15 +11,13 @@ use tokio::io::AsyncRead;
 
 use crate::error::ServerResult;
 
+pub(crate) use self::azure::{AzureBackend, AzureRemoteFile, AzureStorageConfig};
 pub(crate) use self::local::{LocalBackend, LocalRemoteFile, LocalStorageConfig};
 pub(crate) use self::s3::{S3Backend, S3RemoteFile, S3StorageConfig};
 
 /// Reference to a location where a NAR is stored.
 ///
-/// To be compatible with the Nix Binary Cache API, the reference
-/// must be able to be converted to a (time-limited) direct link
-/// to the file that the client will be redirected to when they
-/// request the NAR.
+/// A backend can stream the file or provide a temporary download URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteFile {
     /// File in an S3-compatible storage bucket.
@@ -25,6 +25,9 @@ pub enum RemoteFile {
 
     /// File in local storage.
     Local(LocalRemoteFile),
+
+    /// File in an Azure Blob Storage container.
+    Azure(AzureRemoteFile),
 
     /// A direct HTTP link.
     ///
@@ -44,6 +47,7 @@ pub enum Download {
 #[enum_dispatch(StorageBackend)]
 #[derive(Debug)]
 pub(crate) enum StorageBackendImpl {
+    AzureBackend,
     LocalBackend,
     S3Backend,
 }
@@ -90,6 +94,7 @@ impl RemoteFile {
             Self::S3(f) => format!("s3:{}/{}/{}", f.region, f.bucket, f.key),
             Self::Http(f) => format!("http:{}", f.url),
             Self::Local(f) => format!("local:{}", f.name),
+            Self::Azure(f) => format!("azure:{}/{}/{}", f.account, f.container, f.key),
         }
     }
 }

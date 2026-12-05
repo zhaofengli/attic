@@ -53,7 +53,7 @@ use config::{Config, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
 use middleware::{init_request_state, restrict_host, set_visibility_header};
-use storage::{LocalBackend, S3Backend, StorageBackendImpl};
+use storage::{AzureBackend, LocalBackend, S3Backend, StorageBackendImpl};
 
 type State = Arc<StateInner>;
 type RequestState = Arc<RequestStateInner>;
@@ -149,6 +149,10 @@ impl StateInner {
                     StorageConfig::S3(s3_config) => {
                         let s3 = S3Backend::new(s3_config.clone()).await?;
                         Ok(Arc::new(s3.into()))
+                    }
+                    StorageConfig::Azure(azure_config) => {
+                        let azure = AzureBackend::new(azure_config.clone())?;
+                        Ok(Arc::new(azure.into()))
                     }
                 }
             })
