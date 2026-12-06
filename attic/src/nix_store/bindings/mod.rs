@@ -336,19 +336,19 @@ mod tests {
         let writer = spawn_writer(sender);
         wait_until_writer_blocks(&writer).await;
 
-        let received = tokio::time::timeout(Duration::from_secs(5), async {
+        let (received, eof_accepted) = tokio::time::timeout(Duration::from_secs(30), async {
             let mut received = 0;
             while let Some(chunk) = adapter.next().await {
                 chunk.unwrap();
                 received += 1;
             }
-            received
+            (received, writer.result.await.unwrap())
         })
         .await
-        .expect("the writer must resume once the reader drains the channel");
+        .expect("the writer must resume and finish once the reader drains the channel");
         assert_eq!(received, CHUNKS);
         assert!(adapter.eof);
-        assert!(writer.result.await.unwrap());
+        assert!(eof_accepted);
         assert_eq!(writer.sent.load(Ordering::SeqCst), CHUNKS);
     }
 
