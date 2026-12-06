@@ -46,11 +46,13 @@ mod mpsc {
     pub use tokio::sync::mpsc::{Receiver, Sender, channel, error::SendError};
 }
 
-/// Number of chunks buffered between the Nix C++ writer and the async reader.
+/// Number of writes buffered between the Nix C++ writer and the async reader.
 ///
 /// The writer runs on a blocking thread and reads the store faster than an upload
-/// drains it. With an unbounded channel, a slow upload kept the whole NAR in memory.
-/// Bounding it makes the writer wait for the reader instead.
+/// drains it. With an unbounded channel, a reader that fell behind let most of the
+/// NAR pile up in memory. Bounding it makes the writer wait for the reader instead.
+/// Each message is one Nix write, so the bound in bytes depends on Nix's write size
+/// (at most 64 KiB for file contents, so about 4 MiB per dump).
 const CHANNEL_CAPACITY: usize = 64;
 
 /// Async write request.
@@ -257,5 +259,67 @@ mod ffi {
 
         /// Returns the CA field of the store path.
         fn ca(self: Pin<&mut CPathInfo>) -> String;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const CHUNKS: usize = CHANNEL_CAPACITY * 4;
+
+    /// Sends `CHUNKS` chunks and then EOF, like the C++ dump. Returns how many chunks
+    /// were accepted before the first error, and whether EOF was accepted.
+    fn spawn_writer(mut sender: Box<AsyncWriteSender>) -> tokio::task::JoinHandle<(usize, bool)> {
+        tokio::task::spawn_blocking(move || {
+            let chunk = [0u8; 1024];
+            for sent in 0..CHUNKS {
+                if sender.send(&chunk).is_err() {
+                    return (sent, false);
+                }
+            }
+            (CHUNKS, sender.eof().is_ok())
+        })
+    }
+
+    #[tokio::test]
+    async fn test_writer_waits_for_reader() {
+        let (mut adapter, sender) = AsyncWriteAdapter::new();
+        let writer = spawn_writer(sender);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !writer.is_finished(),
+            "the writer must block once the channel is full"
+        );
+
+        let mut received = 0;
+        while let Some(chunk) = adapter.next().await {
+            chunk.unwrap();
+            received += 1;
+        }
+        assert_eq!(received, CHUNKS);
+        assert!(adapter.eof);
+        assert_eq!(writer.await.unwrap(), (CHUNKS, true));
+    }
+
+    #[tokio::test]
+    async fn test_writer_stops_when_reader_is_dropped() {
+        let (adapter, sender) = AsyncWriteAdapter::new();
+        let writer = spawn_writer(sender);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(adapter);
+
+        let (sent, eof_accepted) = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer must stop once the reader is dropped")
+            .unwrap();
+        assert!(
+            sent < CHUNKS && !eof_accepted,
+            "sends after the reader is dropped must fail (accepted {sent} of {CHUNKS})"
+        );
     }
 }
