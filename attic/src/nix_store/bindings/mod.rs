@@ -43,10 +43,17 @@ pub unsafe fn open_nix_store() -> AtticResult<FfiNixStore> {
 // (tokio, crossbeam, flume)
 mod mpsc {
     // Tokio
-    pub use tokio::sync::mpsc::{
-        UnboundedReceiver, UnboundedSender, error::SendError, unbounded_channel,
-    };
+    pub use tokio::sync::mpsc::{Receiver, Sender, channel, error::SendError};
 }
+
+/// Number of writes buffered between the Nix C++ writer and the async reader.
+///
+/// The writer runs on a blocking thread and reads the store faster than an upload
+/// drains it. With an unbounded channel, a reader that fell behind let most of the
+/// NAR pile up in memory. Bounding it makes the writer wait for the reader instead.
+/// Each message is one Nix write, so the bound in bytes depends on Nix's write size
+/// (at most 64 KiB for file contents, so about 4 MiB per dump).
+const CHANNEL_CAPACITY: usize = 64;
 
 /// Async write request.
 #[derive(Debug)]
@@ -59,18 +66,18 @@ enum AsyncWriteMessage {
 /// Async write request sender.
 #[derive(Clone)]
 pub struct AsyncWriteSender {
-    sender: mpsc::UnboundedSender<AsyncWriteMessage>,
+    sender: mpsc::Sender<AsyncWriteMessage>,
 }
 
 impl AsyncWriteSender {
     fn send(&mut self, data: &[u8]) -> Result<(), mpsc::SendError<AsyncWriteMessage>> {
         let message = AsyncWriteMessage::Data(Vec::from(data));
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 
     fn eof(&mut self) -> Result<(), mpsc::SendError<AsyncWriteMessage>> {
         let message = AsyncWriteMessage::Eof;
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 
     pub(crate) fn rust_error(
@@ -78,19 +85,19 @@ impl AsyncWriteSender {
         error: impl std::error::Error,
     ) -> Result<(), impl std::error::Error> {
         let message = AsyncWriteMessage::Error(error.to_string());
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 }
 
 /// A wrapper of the `AsyncWrite` trait for the synchronous Nix C++ land.
 pub struct AsyncWriteAdapter {
-    receiver: mpsc::UnboundedReceiver<AsyncWriteMessage>,
+    receiver: mpsc::Receiver<AsyncWriteMessage>,
     eof: bool,
 }
 
 impl AsyncWriteAdapter {
     pub fn new() -> (Self, Box<AsyncWriteSender>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
 
         let r = Self {
             receiver,
@@ -252,5 +259,115 @@ mod ffi {
 
         /// Returns the CA field of the store path.
         fn ca(self: Pin<&mut CPathInfo>) -> String;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    const CHUNKS: usize = CHANNEL_CAPACITY * 4;
+
+    struct Writer {
+        /// Sends started, including one that is still waiting.
+        attempted: Arc<AtomicUsize>,
+        /// Sends the channel accepted.
+        sent: Arc<AtomicUsize>,
+        /// Whether EOF was accepted; `false` once a send fails.
+        result: oneshot::Receiver<bool>,
+    }
+
+    /// Sends `CHUNKS` chunks and then EOF, like the C++ dump. A plain thread, not
+    /// `spawn_blocking`, so a writer that a regression leaves blocked cannot hang the
+    /// runtime's shutdown.
+    fn spawn_writer(mut sender: Box<AsyncWriteSender>) -> Writer {
+        let attempted = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (done, result) = oneshot::channel();
+        let (attempts, accepted) = (attempted.clone(), sent.clone());
+        std::thread::spawn(move || {
+            let chunk = [0u8; 1024];
+            for _ in 0..CHUNKS {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                if sender.send(&chunk).is_err() {
+                    let _ = done.send(false);
+                    return;
+                }
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = done.send(sender.eof().is_ok());
+        });
+        Writer {
+            attempted,
+            sent,
+            result,
+        }
+    }
+
+    /// Waits until the writer has filled the channel and started the next send, then
+    /// checks that this send stays blocked.
+    async fn wait_until_writer_blocks(writer: &Writer) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while writer.attempted.load(Ordering::SeqCst) <= CHANNEL_CAPACITY {
+            assert!(
+                Instant::now() < deadline,
+                "the writer never filled the channel"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            writer.attempted.load(Ordering::SeqCst),
+            CHANNEL_CAPACITY + 1,
+            "the writer must block once the channel is full"
+        );
+        assert_eq!(writer.sent.load(Ordering::SeqCst), CHANNEL_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn test_writer_waits_for_reader() {
+        let (mut adapter, sender) = AsyncWriteAdapter::new();
+        let writer = spawn_writer(sender);
+        wait_until_writer_blocks(&writer).await;
+
+        let (received, eof_accepted) = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut received = 0;
+            while let Some(chunk) = adapter.next().await {
+                chunk.unwrap();
+                received += 1;
+            }
+            (received, writer.result.await.unwrap())
+        })
+        .await
+        .expect("the writer must resume and finish once the reader drains the channel");
+        assert_eq!(received, CHUNKS);
+        assert!(adapter.eof);
+        assert!(eof_accepted);
+        assert_eq!(writer.sent.load(Ordering::SeqCst), CHUNKS);
+    }
+
+    #[tokio::test]
+    async fn test_writer_stops_when_reader_is_dropped() {
+        let (adapter, sender) = AsyncWriteAdapter::new();
+        let writer = spawn_writer(sender);
+        wait_until_writer_blocks(&writer).await;
+
+        drop(adapter);
+        let eof_accepted = tokio::time::timeout(Duration::from_secs(5), writer.result)
+            .await
+            .expect("a blocked writer must stop once the reader is dropped")
+            .unwrap();
+        assert!(!eof_accepted);
+        assert_eq!(
+            writer.sent.load(Ordering::SeqCst),
+            CHANNEL_CAPACITY,
+            "sends after the reader is dropped must fail"
+        );
     }
 }
