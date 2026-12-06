@@ -43,10 +43,15 @@ pub unsafe fn open_nix_store() -> AtticResult<FfiNixStore> {
 // (tokio, crossbeam, flume)
 mod mpsc {
     // Tokio
-    pub use tokio::sync::mpsc::{
-        UnboundedReceiver, UnboundedSender, error::SendError, unbounded_channel,
-    };
+    pub use tokio::sync::mpsc::{Receiver, Sender, channel, error::SendError};
 }
+
+/// Number of chunks buffered between the Nix C++ writer and the async reader.
+///
+/// The writer runs on a blocking thread and reads the store faster than an upload
+/// drains it. With an unbounded channel, a slow upload kept the whole NAR in memory.
+/// Bounding it makes the writer wait for the reader instead.
+const CHANNEL_CAPACITY: usize = 64;
 
 /// Async write request.
 #[derive(Debug)]
@@ -59,18 +64,18 @@ enum AsyncWriteMessage {
 /// Async write request sender.
 #[derive(Clone)]
 pub struct AsyncWriteSender {
-    sender: mpsc::UnboundedSender<AsyncWriteMessage>,
+    sender: mpsc::Sender<AsyncWriteMessage>,
 }
 
 impl AsyncWriteSender {
     fn send(&mut self, data: &[u8]) -> Result<(), mpsc::SendError<AsyncWriteMessage>> {
         let message = AsyncWriteMessage::Data(Vec::from(data));
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 
     fn eof(&mut self) -> Result<(), mpsc::SendError<AsyncWriteMessage>> {
         let message = AsyncWriteMessage::Eof;
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 
     pub(crate) fn rust_error(
@@ -78,19 +83,19 @@ impl AsyncWriteSender {
         error: impl std::error::Error,
     ) -> Result<(), impl std::error::Error> {
         let message = AsyncWriteMessage::Error(error.to_string());
-        self.sender.send(message)
+        self.sender.blocking_send(message)
     }
 }
 
 /// A wrapper of the `AsyncWrite` trait for the synchronous Nix C++ land.
 pub struct AsyncWriteAdapter {
-    receiver: mpsc::UnboundedReceiver<AsyncWriteMessage>,
+    receiver: mpsc::Receiver<AsyncWriteMessage>,
     eof: bool,
 }
 
 impl AsyncWriteAdapter {
     pub fn new() -> (Self, Box<AsyncWriteSender>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
 
         let r = Self {
             receiver,
