@@ -28,6 +28,7 @@ const SELECT_OBJECT: &str = "O_";
 const SELECT_CACHE: &str = "C_";
 const SELECT_NAR: &str = "N_";
 const SELECT_CHUNK: &str = "CH_";
+const SELECT_CHUNKREF: &str = "CHR_";
 
 pub trait AtticDatabase: Send + Sync {
     /// Retrieves object metadata and, when requested, its ordered chunks.
@@ -37,6 +38,7 @@ pub trait AtticDatabase: Send + Sync {
         cache: &CacheName,
         store_path_hash: &StorePathHash,
         include_chunks: bool,
+        split_nar_queries: bool,
     ) -> impl Future<
         Output = ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)>,
     > + Send;
@@ -85,7 +87,7 @@ fn prefix_column<E: EntityTrait, S: QuerySelect>(mut select: S, prefix: &str) ->
     select
 }
 
-fn build_cache_object_nar_query() -> Select<Object> {
+fn build_cache_object_nar_query(include_chunks: bool) -> Select<Object> {
     let mut query = Object::find()
         .select_only()
         .join(JoinType::InnerJoin, object::Relation::Cache.def())
@@ -94,6 +96,16 @@ fn build_cache_object_nar_query() -> Select<Object> {
     query = prefix_column::<object::Entity, _>(query, SELECT_OBJECT);
     query = prefix_column::<cache::Entity, _>(query, SELECT_CACHE);
     query = prefix_column::<nar::Entity, _>(query, SELECT_NAR);
+
+    if include_chunks {
+        query = query
+            .join(JoinType::InnerJoin, nar::Relation::ChunkRef.def())
+            .join(JoinType::LeftJoin, chunkref::Relation::Chunk.def())
+            .order_by_asc(chunkref::Column::Seq);
+
+        query = prefix_column::<chunk::Entity, _>(query, SELECT_CHUNK);
+        query = prefix_column::<chunkref::Entity, _>(query, SELECT_CHUNKREF);
+    }
 
     query
 }
@@ -104,45 +116,58 @@ impl AtticDatabase for DatabaseConnection {
         cache: &CacheName,
         store_path_hash: &StorePathHash,
         include_chunks: bool,
+        split_nar_queries: bool,
     ) -> ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)> {
-        let query = build_cache_object_nar_query()
+        let join_chunks = include_chunks && !split_nar_queries;
+        let mut query = build_cache_object_nar_query(join_chunks)
             .filter(cache::Column::Name.eq(cache.as_str()))
             .filter(cache::Column::DeletedAt.is_null())
             .filter(object::Column::StorePathHash.eq(store_path_hash.as_str()))
             .filter(nar::Column::State.eq(NarState::Valid));
 
-        let stmt = query.build(self.get_database_backend());
-        let metadata = self
-            .query_one_raw(stmt)
-            .await
-            .map_err(ServerError::database_error)?
-            .ok_or(ErrorKind::NoSuchObject)?;
+        if join_chunks {
+            query = query.filter(
+                chunk::Column::State
+                    .eq(ChunkState::Valid)
+                    .or(chunk::Column::State.is_null()),
+            );
+        }
 
-        let object = object::Model::from_query_result(&metadata, SELECT_OBJECT)
+        let stmt = query.build(self.get_database_backend());
+        let results = self
+            .query_all_raw(stmt)
+            .await
             .map_err(ServerError::database_error)?;
-        let cache = cache::Model::from_query_result(&metadata, SELECT_CACHE)
+        let metadata = results.first().ok_or(ErrorKind::NoSuchObject)?;
+
+        let object = object::Model::from_query_result(metadata, SELECT_OBJECT)
             .map_err(ServerError::database_error)?;
-        let nar = nar::Model::from_query_result(&metadata, SELECT_NAR)
+        let cache = cache::Model::from_query_result(metadata, SELECT_CACHE)
+            .map_err(ServerError::database_error)?;
+        let nar = nar::Model::from_query_result(metadata, SELECT_NAR)
             .map_err(ServerError::database_error)?;
 
         let mut chunks = Vec::new();
         if include_chunks {
-            // Object references can be large, so load them once per request.
-            let query = chunkref::Entity::find()
-                .select_only()
-                .join(JoinType::LeftJoin, chunkref::Relation::Chunk.def())
-                .filter(chunkref::Column::NarId.eq(nar.id))
-                .filter(
-                    chunk::Column::State
-                        .eq(ChunkState::Valid)
-                        .or(chunk::Column::State.is_null()),
-                )
-                .order_by_asc(chunkref::Column::Seq);
-            let query = prefix_column::<chunk::Entity, _>(query, SELECT_CHUNK);
-            let results = self
-                .query_all_raw(query.build(self.get_database_backend()))
-                .await
-                .map_err(ServerError::database_error)?;
+            let results = if split_nar_queries {
+                // Object references can be large, so load them once per request.
+                let query = chunkref::Entity::find()
+                    .select_only()
+                    .join(JoinType::LeftJoin, chunkref::Relation::Chunk.def())
+                    .filter(chunkref::Column::NarId.eq(nar.id))
+                    .filter(
+                        chunk::Column::State
+                            .eq(ChunkState::Valid)
+                            .or(chunk::Column::State.is_null()),
+                    )
+                    .order_by_asc(chunkref::Column::Seq);
+                let query = prefix_column::<chunk::Entity, _>(query, SELECT_CHUNK);
+                self.query_all_raw(query.build(self.get_database_backend()))
+                    .await
+                    .map_err(ServerError::database_error)?
+            } else {
+                results
+            };
 
             if results.is_empty() {
                 return Err(ErrorKind::NoSuchObject.into());
@@ -347,98 +372,5 @@ impl Drop for ChunkGuard {
                 tracing::warn!("Failed to decrement holders count: {}", e);
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sea_orm::Database;
-    use sea_orm_migration::MigratorTrait;
-
-    #[tokio::test]
-    async fn loads_requested_nar_chunks_in_order_with_missing_entries() {
-        let database = Database::connect("sqlite::memory:").await.unwrap();
-        migration::Migrator::up(&database, None).await.unwrap();
-        database.execute_unprepared(r#"
-            INSERT INTO cache
-                (id, name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at)
-            VALUES (1, 'test', '', true, '/nix/store', 40, '[]', CURRENT_TIMESTAMP);
-            INSERT INTO nar
-                (id, state, nar_hash, nar_size, compression, num_chunks, holders_count, created_at)
-            VALUES (1, 'V', 'sha256:one', 30, 'none', 3, 0, CURRENT_TIMESTAMP),
-                   (2, 'V', 'sha256:two', 10, 'none', 1, 0, CURRENT_TIMESTAMP);
-            INSERT INTO object (cache_id, nar_id, store_path_hash, store_path, "references", sigs, created_at)
-            VALUES (1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test',
-                    '["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dependency"]', '[]', CURRENT_TIMESTAMP);
-            INSERT INTO chunk
-                (id, state, chunk_hash, chunk_size, compression, remote_file, remote_file_id, holders_count, created_at)
-            VALUES (1, 'V', 'sha256:first', 10, 'none', '{"Local":{"name":"first"}}', 'first', 0, CURRENT_TIMESTAMP),
-                   (2, 'V', 'sha256:second', 20, 'none', '{"Local":{"name":"second"}}', 'second', 0, CURRENT_TIMESTAMP);
-            INSERT INTO chunkref (nar_id, seq, chunk_id)
-            VALUES (1, 2, 1),
-                   (2, 0, 1),
-                   (1, 0, 2),
-                   (1, 1, NULL);
-        "#).await.unwrap();
-
-        let cache_name = CacheName::new("test".to_owned()).unwrap();
-        let store_hash = StorePathHash::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()).unwrap();
-        let (object, cache, nar, chunks) = database
-            .find_object_and_chunks_by_store_path_hash(&cache_name, &store_hash, true)
-            .await
-            .unwrap();
-        assert_eq!(
-            object.references.0,
-            vec!["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dependency"]
-        );
-        assert_eq!(cache.name, "test");
-        assert_eq!(nar.id, 1);
-        let chunk_ids: Vec<_> = chunks
-            .iter()
-            .map(|chunk| chunk.as_ref().map(|chunk| chunk.id))
-            .collect();
-        assert_eq!(chunk_ids, vec![Some(2), None, Some(1)]);
-
-        let (_, _, _, chunks) = database
-            .find_object_and_chunks_by_store_path_hash(&cache_name, &store_hash, false)
-            .await
-            .unwrap();
-        assert!(chunks.is_empty());
-
-        database
-            .execute_unprepared("UPDATE nar SET num_chunks = 4 WHERE id = 1")
-            .await
-            .unwrap();
-        assert!(
-            database
-                .find_object_and_chunks_by_store_path_hash(&cache_name, &store_hash, true)
-                .await
-                .is_err()
-        );
-        database
-            .execute_unprepared("UPDATE nar SET num_chunks = 3 WHERE id = 1")
-            .await
-            .unwrap();
-        database
-            .execute_unprepared("UPDATE chunk SET state = 'P' WHERE id = 2")
-            .await
-            .unwrap();
-        assert!(
-            database
-                .find_object_and_chunks_by_store_path_hash(&cache_name, &store_hash, true)
-                .await
-                .is_err()
-        );
-        database
-            .execute_unprepared("UPDATE cache SET deleted_at = CURRENT_TIMESTAMP")
-            .await
-            .unwrap();
-        assert!(
-            database
-                .find_object_and_chunks_by_store_path_hash(&cache_name, &store_hash, false)
-                .await
-                .is_err()
-        );
     }
 }

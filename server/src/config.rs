@@ -214,6 +214,10 @@ pub struct DatabaseConfig {
     /// If enabled, a heartbeat query will be sent every minute.
     #[serde(default = "default_db_heartbeat")]
     pub heartbeat: bool,
+
+    /// Reduce per-download memory by fetching NAR metadata and chunks separately.
+    #[serde(default, rename = "split-nar-queries")]
+    pub split_nar_queries: bool,
 }
 
 /// File storage configuration.

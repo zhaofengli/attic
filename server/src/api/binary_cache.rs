@@ -139,7 +139,12 @@ async fn get_store_path_info(
     let (object, cache, nar, _) = state
         .database()
         .await?
-        .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, false)
+        .find_object_and_chunks_by_store_path_hash(
+            &cache_name,
+            &store_path_hash,
+            false,
+            state.config.database.split_nar_queries,
+        )
         .await?;
 
     let permission = req_state
@@ -193,7 +198,12 @@ async fn get_nar(
     let database = state.database().await?;
 
     let (object, cache, _nar, chunks) = database
-        .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, true)
+        .find_object_and_chunks_by_store_path_hash(
+            &cache_name,
+            &store_path_hash,
+            true,
+            state.config.database.split_nar_queries,
+        )
         .await?;
 
     let permission = req_state
