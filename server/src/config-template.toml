@@ -50,7 +50,7 @@ url = "%database_url%"
 #heartbeat = false
 
 # "split" reduces memory use for highly chunked NARs with an extra database round trip
-#nar-query-optimize = "none"
+#nar-query-optimize = "split"
 
 # File storage configuration
 [storage]

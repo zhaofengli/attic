@@ -207,10 +207,10 @@ impl From<JWTSigningConfig> for SignatureType {
 /// An enum allows a heuristic-based strategy to be added in the future.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub enum NarQueryOptimize {
-    #[default]
     #[serde(rename = "none")]
     None,
 
+    #[default]
     #[serde(rename = "split")]
     Split,
 }
