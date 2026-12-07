@@ -143,7 +143,7 @@ async fn get_store_path_info(
             &cache_name,
             &store_path_hash,
             false,
-            state.config.database.split_nar_queries,
+            state.config.database.nar_query_optimize,
         )
         .await?;
 
@@ -202,7 +202,7 @@ async fn get_nar(
             &cache_name,
             &store_path_hash,
             true,
-            state.config.database.split_nar_queries,
+            state.config.database.nar_query_optimize,
         )
         .await?;
 

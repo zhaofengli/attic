@@ -49,8 +49,8 @@ url = "%database_url%"
 # If enabled, a heartbeat query will be sent every minute
 #heartbeat = false
 
-# Reduce memory use for highly chunked NARs with an extra database round trip
-#split-nar-queries = false
+# "split" reduces memory use for highly chunked NARs with an extra database round trip
+#nar-query-optimize = "none"
 
 # File storage configuration
 [storage]

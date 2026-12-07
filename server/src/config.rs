@@ -202,6 +202,19 @@ impl From<JWTSigningConfig> for SignatureType {
     }
 }
 
+/// NAR query optimization strategy.
+///
+/// An enum allows a heuristic-based strategy to be added in the future.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub enum NarQueryOptimize {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+
+    #[serde(rename = "split")]
+    Split,
+}
+
 /// Database connection configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
@@ -215,9 +228,9 @@ pub struct DatabaseConfig {
     #[serde(default = "default_db_heartbeat")]
     pub heartbeat: bool,
 
-    /// Reduce per-download memory by fetching NAR metadata and chunks separately.
-    #[serde(default, rename = "split-nar-queries")]
-    pub split_nar_queries: bool,
+    /// NAR query optimization strategy.
+    #[serde(default, rename = "nar-query-optimize")]
+    pub nar_query_optimize: NarQueryOptimize,
 }
 
 /// File storage configuration.

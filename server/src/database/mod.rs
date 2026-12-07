@@ -13,6 +13,7 @@ use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query, Value};
 use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
 use tokio::task;
 
+use crate::config::NarQueryOptimize;
 use crate::error::{ErrorKind, ServerError, ServerResult};
 use crate::narinfo::Compression;
 use attic::cache::CacheName;
@@ -38,7 +39,7 @@ pub trait AtticDatabase: Send + Sync {
         cache: &CacheName,
         store_path_hash: &StorePathHash,
         include_chunks: bool,
-        split_nar_queries: bool,
+        nar_query_optimize: NarQueryOptimize,
     ) -> impl Future<
         Output = ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)>,
     > + Send;
@@ -116,8 +117,12 @@ impl AtticDatabase for DatabaseConnection {
         cache: &CacheName,
         store_path_hash: &StorePathHash,
         include_chunks: bool,
-        split_nar_queries: bool,
+        nar_query_optimize: NarQueryOptimize,
     ) -> ServerResult<(ObjectModel, CacheModel, NarModel, Vec<Option<ChunkModel>>)> {
+        let split_nar_queries = match nar_query_optimize {
+            NarQueryOptimize::None => false,
+            NarQueryOptimize::Split => true,
+        };
         let join_chunks = include_chunks && !split_nar_queries;
         let mut query = build_cache_object_nar_query(join_chunks)
             .filter(cache::Column::Name.eq(cache.as_str()))
