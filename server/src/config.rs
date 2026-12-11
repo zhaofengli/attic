@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -267,6 +268,26 @@ pub struct ChunkingConfig {
     /// The preferred maximum size of a chunk, in bytes.
     #[serde(rename = "max-size")]
     pub max_size: usize,
+
+    /// The number of chunks to request ahead when serving a chunked NAR.
+    ///
+    /// Each chunk is a separate storage request, so a single NAR downloads
+    /// at roughly `download-prefetch × avg-size / storage round-trip time`
+    /// until it reaches the available bandwidth. To fill the bandwidth, set
+    /// it to about `bandwidth × round-trip time / avg-size`: higher for
+    /// smaller chunks or a high-latency backend such as S3.
+    ///
+    /// Each in-flight chunk may be buffered while it waits its turn, so a
+    /// NAR being served can hold up to about `download-prefetch × max-size`
+    /// in memory.
+    ///
+    /// Unlike the other values here, this only affects downloads, so it
+    /// can be changed at any time without affecting deduplication.
+    ///
+    /// By default, 2 chunks are requested ahead.
+    #[serde(rename = "download-prefetch")]
+    #[serde(default = "default_chunking_download_prefetch")]
+    pub download_prefetch: NonZeroUsize,
 }
 
 /// Compression configuration.
@@ -565,6 +586,9 @@ fn default_default_retention_period() -> Duration {
 fn default_max_nar_info_size() -> usize {
     1024 * 1024 // 1 MiB
 }
+fn default_chunking_download_prefetch() -> NonZeroUsize {
+    NonZeroUsize::new(2).unwrap()
+}
 
 fn load_config_from_path(path: &Path) -> Result<Config> {
     tracing::info!("Using configurations: {:?}", path);
@@ -610,4 +634,32 @@ pub fn get_xdg_data_path() -> anyhow::Result<PathBuf> {
     let data_path = xdg_dirs.create_data_directory("")?;
 
     Ok(data_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHUNKING: &str = r#"
+        nar-size-threshold = 65536
+        min-size = 16384
+        avg-size = 65536
+        max-size = 262144
+    "#;
+
+    #[test]
+    fn test_chunking_download_prefetch() {
+        let config: ChunkingConfig = toml::from_str(CHUNKING).unwrap();
+        assert_eq!(config.download_prefetch.get(), 2);
+
+        let config: ChunkingConfig =
+            toml::from_str(&format!("{CHUNKING}\ndownload-prefetch = 32")).unwrap();
+        assert_eq!(config.download_prefetch.get(), 32);
+
+        // merge_chunks would never make progress with 0
+        assert!(
+            toml::from_str::<ChunkingConfig>(&format!("{CHUNKING}\ndownload-prefetch = 0"))
+                .is_err()
+        );
+    }
 }

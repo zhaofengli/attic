@@ -104,6 +104,17 @@ avg-size = 65536            # 64 KiB
 # The preferred maximum size of a chunk, in bytes
 max-size = 262144           # 256 KiB
 
+# The number of chunks to request ahead when serving a chunked NAR
+#
+# A NAR downloads at roughly download-prefetch × avg-size per storage
+# round trip, so raise it if large NARs download slowly from a
+# high-latency backend such as S3. Costs up to download-prefetch ×
+# max-size of memory per NAR being served.
+#
+# Unlike the values above, this only affects downloads and can be
+# changed at any time.
+#download-prefetch = 2
+
 # Compression
 [compression]
 # Compression type
