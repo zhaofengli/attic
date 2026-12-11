@@ -10,6 +10,14 @@ There are four main parameters that control chunking in Attic:
 - `avg-size`: The preferred average size of a chunk, in bytes
 - `max-size`: The preferred maximum size of a chunk, in bytes
 
+A fifth, optional parameter controls how chunked NARs are served:
+
+- `download-prefetch`: The number of chunks to request ahead when serving a chunked NAR (default: 2)
+    - Each chunk is a separate storage request, so a NAR downloads at roughly `download-prefetch × avg-size / round-trip time` until it reaches the available bandwidth
+    - To fill the bandwidth, set it to about `bandwidth × round-trip time / avg-size`: higher for smaller chunks or a high-latency backend such as S3
+    - Each NAR being served can buffer up to about `download-prefetch × max-size` in memory
+    - Unlike the other parameters, it only affects downloads, so it can be changed at any time without affecting deduplication
+
 ## Configuration
 
 When upgrading from an older version without support for chunking, you must include the new `[chunking]` section:
