@@ -39,8 +39,9 @@ use attic::cache::CacheName;
 use attic::error::AtticResult;
 use attic::nix_store::{NixStore, StorePath, StorePathHash, ValidPathInfo};
 
-type JobSender = channel::Sender<ValidPathInfo>;
-type JobReceiver = channel::Receiver<ValidPathInfo>;
+type Job = (Arc<NixStore>, ValidPathInfo);
+type JobSender = channel::Sender<Job>;
+type JobReceiver = channel::Receiver<Job>;
 
 /// Configuration for pushing store paths.
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +70,6 @@ pub struct PushSessionConfig {
 /// cache.
 pub struct Pusher {
     api: ApiClient,
-    store: Arc<NixStore>,
     cache: CacheName,
     cache_config: CacheConfig,
     workers: Vec<JoinHandle<HashMap<StorePath, Result<()>>>>,
@@ -143,7 +143,6 @@ struct NarStreamProgress<S> {
 
 impl Pusher {
     pub fn new(
-        store: Arc<NixStore>,
         api: ApiClient,
         cache: CacheName,
         cache_config: CacheConfig,
@@ -156,7 +155,6 @@ impl Pusher {
         for _ in 0..config.num_workers {
             workers.push(spawn(Self::worker(
                 receiver.clone(),
-                store.clone(),
                 api.clone(),
                 cache.clone(),
                 mp.clone(),
@@ -166,7 +164,6 @@ impl Pusher {
 
         Self {
             api,
-            store,
             cache,
             cache_config,
             workers,
@@ -175,8 +172,11 @@ impl Pusher {
     }
 
     /// Queues a store path to be pushed.
-    pub async fn queue(&self, path_info: ValidPathInfo) -> Result<()> {
-        self.sender.send(path_info).await.map_err(|e| anyhow!(e))
+    pub async fn queue(&self, store: Arc<NixStore>, path_info: ValidPathInfo) -> Result<()> {
+        self.sender
+            .send((store, path_info))
+            .await
+            .map_err(|e| anyhow!(e))
     }
 
     /// Waits for all workers to terminate, returning all results.
@@ -198,12 +198,13 @@ impl Pusher {
     /// Creates a push plan.
     pub async fn plan(
         &self,
+        store: Arc<NixStore>,
         roots: Vec<StorePath>,
         no_closure: bool,
         ignore_upstream_filter: bool,
     ) -> Result<PushPlan> {
         PushPlan::plan(
-            self.store.clone(),
+            store,
             &self.api,
             &self.cache,
             &self.cache_config,
@@ -225,7 +226,6 @@ impl Pusher {
 
     async fn worker(
         receiver: JobReceiver,
-        store: Arc<NixStore>,
         api: ApiClient,
         cache: CacheName,
         mp: MultiProgress,
@@ -234,8 +234,8 @@ impl Pusher {
         let mut results = HashMap::new();
 
         loop {
-            let path_info = match receiver.recv().await {
-                Ok(path_info) => path_info,
+            let (store, path_info) = match receiver.recv().await {
+                Ok(job) => job,
                 Err(_) => {
                     // channel is closed - we are done
                     break;
@@ -246,7 +246,7 @@ impl Pusher {
 
             let r = upload_path(
                 path_info,
-                store.clone(),
+                store,
                 api.clone(),
                 &cache,
                 mp.clone(),
@@ -342,8 +342,19 @@ impl PushSession {
                     .collect()
             };
 
+            if roots_vec.is_empty() {
+                if done {
+                    break;
+                }
+                continue;
+            }
+
+            // Idle watchers must not hold the schema lock, directly or via
+            // the daemon. Share one connection across this batch and its jobs.
+            let store = Arc::new(tokio::task::spawn_blocking(NixStore::connect).await??);
             let mut plan = pusher
                 .plan(
+                    store.clone(),
                     roots_vec,
                     config.no_closure,
                     config.ignore_upstream_cache_filter,
@@ -356,18 +367,18 @@ impl PushSession {
 
             // Push everything
             for (store_path_hash, path_info) in plan.store_path_map.into_iter() {
-                pusher.queue(path_info).await?;
+                pusher.queue(store.clone(), path_info).await?;
                 known_paths.insert(store_path_hash);
             }
 
             drop(known_paths);
 
             if done {
-                let result = pusher.wait().await;
-                result_sender.send(Ok(result)).await?;
-                return Ok(());
+                break;
             }
         }
+        result_sender.send(Ok(pusher.wait().await)).await?;
+        Ok(())
     }
 
     /// Waits for all workers to terminate, returning all results.
