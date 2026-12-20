@@ -72,8 +72,27 @@ pub struct Pusher {
     store: Arc<NixStore>,
     cache: CacheName,
     cache_config: CacheConfig,
-    workers: Vec<JoinHandle<HashMap<StorePath, Result<()>>>>,
+    workers: Vec<JoinHandle<()>>,
+    state: Arc<Mutex<PushState>>,
     sender: JobSender,
+}
+
+#[derive(Default)]
+struct PushState {
+    // Session paths that are queued, in flight, or successfully uploaded.
+    known_paths: HashSet<StorePathHash>,
+    results: HashMap<StorePath, Result<()>>,
+}
+
+impl PushState {
+    fn finish(&mut self, path: StorePath, result: Result<()>) {
+        if result.is_err() {
+            self.known_paths.remove(&path.to_hash());
+        }
+        // A later attempt may run on a different worker. Keep the latest
+        // result rather than merging per-worker maps in worker order.
+        self.results.insert(path, result);
+    }
 }
 
 /// A wrapper over a `Pusher` that accepts a stream of `StorePath`s.
@@ -152,6 +171,7 @@ impl Pusher {
     ) -> Self {
         let (sender, receiver) = channel::unbounded();
         let mut workers = Vec::new();
+        let state = Arc::new(Mutex::new(PushState::default()));
 
         for _ in 0..config.num_workers {
             workers.push(spawn(Self::worker(
@@ -161,6 +181,7 @@ impl Pusher {
                 cache.clone(),
                 mp.clone(),
                 config,
+                state.clone(),
             )));
         }
 
@@ -170,6 +191,7 @@ impl Pusher {
             cache,
             cache_config,
             workers,
+            state,
             sender,
         }
     }
@@ -185,14 +207,10 @@ impl Pusher {
     pub async fn wait(self) -> HashMap<StorePath, Result<()>> {
         drop(self.sender);
 
-        join_all(self.workers)
-            .await
-            .into_iter()
-            .map(|joinresult| joinresult.unwrap())
-            .fold(HashMap::new(), |mut acc, results| {
-                acc.extend(results);
-                acc
-            })
+        for result in join_all(self.workers).await {
+            result.unwrap();
+        }
+        std::mem::take(&mut self.state.lock().await.results)
     }
 
     /// Creates a push plan.
@@ -230,9 +248,8 @@ impl Pusher {
         cache: CacheName,
         mp: MultiProgress,
         config: PushConfig,
-    ) -> HashMap<StorePath, Result<()>> {
-        let mut results = HashMap::new();
-
+        state: Arc<Mutex<PushState>>,
+    ) {
         loop {
             let path_info = match receiver.recv().await {
                 Ok(path_info) => path_info,
@@ -254,10 +271,8 @@ impl Pusher {
             )
             .await;
 
-            results.insert(store_path, r);
+            state.lock().await.finish(store_path, r);
         }
-
-        results
     }
 }
 
@@ -266,18 +281,8 @@ impl PushSession {
         let (sender, receiver) = channel::unbounded();
         let (result_sender, result_receiver) = mpsc::channel(1);
 
-        let known_paths_mutex = Arc::new(Mutex::new(HashSet::new()));
-
         spawn(async move {
-            if let Err(e) = Self::worker(
-                pusher,
-                config,
-                known_paths_mutex.clone(),
-                receiver.clone(),
-                result_sender.clone(),
-            )
-            .await
-            {
+            if let Err(e) = Self::worker(pusher, config, receiver, result_sender.clone()).await {
                 let _ = result_sender.send(Err(e)).await;
             }
         });
@@ -291,7 +296,6 @@ impl PushSession {
     async fn worker(
         pusher: Pusher,
         config: PushSessionConfig,
-        known_paths_mutex: Arc<Mutex<HashSet<StorePathHash>>>,
         receiver: channel::Receiver<SessionQueueCommand>,
         result_sender: mpsc::Sender<Result<HashMap<StorePath, Result<()>>>>,
     ) -> Result<()> {
@@ -335,10 +339,10 @@ impl PushSession {
 
             // Compute push plan
             let roots_vec: Vec<StorePath> = {
-                let known_paths = known_paths_mutex.lock().await;
+                let state = pusher.state.lock().await;
                 roots
                     .drain()
-                    .filter(|root| !known_paths.contains(&root.to_hash()))
+                    .filter(|root| !state.known_paths.contains(&root.to_hash()))
                     .collect()
             };
 
@@ -350,17 +354,15 @@ impl PushSession {
                 )
                 .await?;
 
-            let mut known_paths = known_paths_mutex.lock().await;
-            plan.store_path_map
-                .retain(|sph, _| !known_paths.contains(sph));
-
-            // Push everything
-            for (store_path_hash, path_info) in plan.store_path_map.into_iter() {
-                pusher.queue(path_info).await?;
-                known_paths.insert(store_path_hash);
+            // Reserve before dispatch so even an immediate failure can release the path.
+            {
+                let mut state = pusher.state.lock().await;
+                plan.store_path_map
+                    .retain(|hash, _| state.known_paths.insert(hash.clone()));
             }
-
-            drop(known_paths);
+            for path_info in plan.store_path_map.into_values() {
+                pusher.queue(path_info).await?;
+            }
 
             if done {
                 let result = pusher.wait().await;
@@ -395,6 +397,33 @@ impl PushSession {
         self.sender
             .send_blocking(SessionQueueCommand::Flush)
             .map_err(|e| anyhow!(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_upload_can_be_queued_again() -> Result<()> {
+        let store = NixStore::connect()?;
+        let path = store.parse_store_path(
+            store
+                .store_dir()
+                .join("nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps"),
+        )?;
+        let mut state = PushState::default();
+        assert!(state.known_paths.insert(path.to_hash()));
+        assert!(!state.known_paths.insert(path.to_hash()));
+
+        state.finish(path.clone(), Err(anyhow!("upload failed")));
+        assert!(state.results[&path].is_err());
+        assert!(state.known_paths.insert(path.to_hash()));
+
+        state.finish(path.clone(), Ok(()));
+        assert!(state.results[&path].is_ok());
+        assert!(!state.known_paths.insert(path.to_hash()));
+        Ok(())
     }
 }
 
