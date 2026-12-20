@@ -153,6 +153,11 @@ pub struct ValidPathInfo {
 
 #[cfg_attr(not(feature = "nix_store"), allow(dead_code))]
 impl StorePath {
+    /// Parse a path relative to a known store directory without opening the store.
+    pub fn from_path(store_dir: &Path, path: &Path) -> AtticResult<Self> {
+        Self::from_base_name(to_base_name(store_dir, path)?)
+    }
+
     /// Creates a StorePath with a base name.
     fn from_base_name(base_name: PathBuf) -> AtticResult<Self> {
         let s = base_name

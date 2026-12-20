@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
@@ -48,8 +47,7 @@ pub async fn run(opts: Opts) -> Result<()> {
 
     let config = Config::load()?;
 
-    let store = Arc::new(NixStore::connect()?);
-    let store_dir = store.store_dir().to_owned();
+    let store_dir = NixStore::connect()?.store_dir().to_owned();
 
     let (server_name, server, cache) = config.resolve_cache(&sub.cache)?;
     let mut api = ApiClient::from_server_config(server.clone())?;
@@ -73,15 +71,8 @@ pub async fn run(opts: Opts) -> Result<()> {
     };
 
     let mp = MultiProgress::new();
-    let session = Pusher::new(
-        store.clone(),
-        api,
-        cache.to_owned(),
-        cache_config,
-        mp,
-        push_config,
-    )
-    .into_push_session(push_session_config);
+    let session = Pusher::new(api, cache.to_owned(), cache_config, mp, push_config)
+        .into_push_session(push_session_config);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
 
@@ -108,7 +99,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                         .iter()
                         .filter_map(|p| {
                             let base = strip_lock_file(p)?;
-                            store.parse_store_path(base).ok()
+                            StorePath::from_path(&store_dir, &base).ok()
                         })
                         .collect::<Vec<StorePath>>();
 

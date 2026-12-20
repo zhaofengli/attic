@@ -75,7 +75,12 @@ impl PushContext {
 
         let plan = self
             .pusher
-            .plan(roots, self.no_closure, self.ignore_upstream_cache_filter)
+            .plan(
+                self.store.clone(),
+                roots,
+                self.no_closure,
+                self.ignore_upstream_cache_filter,
+            )
             .await?;
 
         if plan.store_path_map.is_empty() {
@@ -102,7 +107,7 @@ impl PushContext {
         }
 
         for (_, path_info) in plan.store_path_map {
-            self.pusher.queue(path_info).await?;
+            self.pusher.queue(self.store.clone(), path_info).await?;
         }
 
         let results = self.pusher.wait().await;
@@ -164,14 +169,7 @@ pub async fn run(opts: Opts) -> Result<()> {
 
     let mp = MultiProgress::new();
 
-    let pusher = Pusher::new(
-        store.clone(),
-        api,
-        cache_name.to_owned(),
-        cache_config,
-        mp,
-        push_config,
-    );
+    let pusher = Pusher::new(api, cache_name.to_owned(), cache_config, mp, push_config);
 
     let push_ctx = PushContext {
         store,
